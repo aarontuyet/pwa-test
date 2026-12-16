@@ -1,35 +1,36 @@
-const CACHE_PREFIX = "pwa-studio-";
-const SHELL_CACHE = `${CACHE_PREFIX}shell-2026-07-28-1`;
-const MEDIA_CACHE = `${CACHE_PREFIX}media-1`;
-
-const SHELL_ASSETS = [
-  "./",
-  "./index.html",
-  "./quotes.html",
-  "./art.html",
-  "./movies.html",
-  "./style.css",
-  "./pwa.js",
-  "./quoteapp.js",
-  "./art-reference.js",
-  "./movies.js",
-  "./manifest.json",
-  "./data.json",
-  "./images.json",
-  "./art-references.json",
-  "./TAOPROJECT_Master_Table - PWA.csv",
-  "./icons/icon-192.png",
-  "./icons/icon-512.png",
-  "./icons/icon-maskable-512.png"
-];
+/* ArtGuru service worker.
+ *
+ * Strategy by content type (see docs/ARTGURU_INITIAL_ASSESSMENT.md section 15):
+ *   - App shell (HTML, manifest, icons): network-first, 3 s timeout, then cache. Keeps releases fresh.
+ *   - /assets/* (hashed filenames): cache-first. A changed file always has a new name.
+ *   - /data/*.json (curated data): stale-while-revalidate.
+ *   - /images/* (local images): cache-first, capped. "Pinned" images (Settings > offline) are never evicted.
+ *   - api.wellcomecollection.org JSON: network-first, small capped cache for brief offline use.
+ *   - External images (IIIF) are NOT cached here. The browser HTTP cache handles them.
+ * Updates: a new worker waits until the page asks it to take over (no surprise reloads during a session).
+ */
+const BUILD = "20261216-1432";
+const PRECACHE = ["./index.html","./manifest.webmanifest","./icons/icon-192.png","./icons/icon-512.png","./assets/index-C5piCoPr.js","./assets/index-DiUkRNDN.css","./assets/inter-latin-wght-normal-B-_oQOMI.woff2","./assets/newsreader-latin-wght-italic-Bxi8ein9.woff2","./assets/newsreader-latin-wght-normal-CCVVNp6i.woff2","./data/films.json","./data/library.json","./data/quote-images.json","./data/quotes.json"];
+const PREFIX = "artguru-";
+const SHELL = `${PREFIX}shell-${BUILD}`;
+const DATA = `${PREFIX}data-${BUILD}`;
+const IMAGES = `${PREFIX}images`;
+const API = `${PREFIX}api`;
+const PINNED = `${PREFIX}pinned`;
+const KEEP = new Set([SHELL, DATA, IMAGES, API, PINNED]);
+const IMAGE_CAP = 200;
+const API_CAP = 60;
+const NETWORK_TIMEOUT_MS = 3000;
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
     (async () => {
-      const shellCache = await caches.open(SHELL_CACHE);
-      await shellCache.addAll(SHELL_ASSETS);
-      await cacheQuoteImages();
-      await self.skipWaiting();
+      const shell = await caches.open(SHELL);
+      const data = await caches.open(DATA);
+      // Core files only. A single failure must not block installation.
+      await Promise.allSettled(
+        PRECACHE.map((url) => (url.includes("/data/") ? data : shell).add(new Request(url, { cache: "reload" })))
+      );
     })()
   );
 });
@@ -37,87 +38,97 @@ self.addEventListener("install", (event) => {
 self.addEventListener("activate", (event) => {
   event.waitUntil(
     (async () => {
-      const currentCaches = new Set([SHELL_CACHE, MEDIA_CACHE]);
-      const cacheNames = await caches.keys();
-
+      const names = await caches.keys();
       await Promise.all(
-        cacheNames
-          .filter(
-            (cacheName) =>
-              cacheName.startsWith(CACHE_PREFIX) &&
-              !currentCaches.has(cacheName)
-          )
-          .map((cacheName) => caches.delete(cacheName))
+        names
+          .filter((n) => (n.startsWith(PREFIX) && !KEEP.has(n)) || n.startsWith("pwa-studio-"))
+          .map((n) => caches.delete(n))
       );
-
       await self.clients.claim();
     })()
   );
 });
 
-self.addEventListener("fetch", (event) => {
-  const request = event.request;
-  const url = new URL(request.url);
-
-  if (
-    request.method !== "GET" ||
-    url.origin !== self.location.origin ||
-    request.headers.has("range")
-  ) {
-    return;
-  }
-
-  event.respondWith(networkFirst(request));
+self.addEventListener("message", (event) => {
+  if (event.data === "SKIP_WAITING") self.skipWaiting();
 });
 
-async function cacheQuoteImages() {
-  try {
-    const response = await fetch("./images.json", { cache: "reload" });
-    if (!response.ok) return;
+self.addEventListener("fetch", (event) => {
+  const req = event.request;
+  if (req.method !== "GET" || req.headers.has("range")) return;
+  const url = new URL(req.url);
+  const scope = new URL(self.registration.scope);
 
-    const imagePaths = await response.json();
-    const mediaCache = await caches.open(MEDIA_CACHE);
-
-    await Promise.allSettled(
-      imagePaths.map(async (path) => {
-        const imageUrl = new URL(path, self.registration.scope);
-        const imageResponse = await fetch(imageUrl);
-
-        if (imageResponse.ok) {
-          await mediaCache.put(imageUrl, imageResponse);
-        }
-      })
-    );
-  } catch (error) {
-    console.warn("Quote images will be cached as they are viewed.", error);
+  if (url.hostname === "api.wellcomecollection.org") {
+    event.respondWith(networkFirst(req, API, 6000, API_CAP));
+    return;
   }
+  if (url.origin !== scope.origin) return;
+
+  const path = url.pathname.slice(scope.pathname.length);
+  if (path.startsWith("assets/")) event.respondWith(cacheFirst(req, SHELL));
+  else if (path.startsWith("data/")) event.respondWith(staleWhileRevalidate(req, DATA));
+  else if (path.startsWith("images/")) event.respondWith(cacheFirst(req, IMAGES, IMAGE_CAP));
+  else if (req.mode === "navigate") event.respondWith(navigate(req, scope));
+  else event.respondWith(networkFirst(req, SHELL, NETWORK_TIMEOUT_MS));
+});
+
+async function trim(cacheName, max) {
+  const cache = await caches.open(cacheName);
+  const keys = await cache.keys();
+  for (let i = 0; i < keys.length - max; i++) await cache.delete(keys[i]);
 }
 
-async function networkFirst(request) {
-  const cacheName =
-    request.destination === "image" ? MEDIA_CACHE : SHELL_CACHE;
-  const cache = await caches.open(cacheName);
-
-  try {
-    const response = await fetch(request);
-
-    if (response.ok) {
-      try {
-        await cache.put(request, response.clone());
-      } catch (error) {
-        console.warn("The response loaded but could not be cached.", error);
-      }
-    }
-
-    return response;
-  } catch (error) {
-    const cachedResponse = await cache.match(request);
-    if (cachedResponse) return cachedResponse;
-
-    if (request.mode === "navigate") {
-      return caches.match("./index.html");
-    }
-
-    throw error;
+async function cacheFirst(req, cacheName, cap) {
+  const hit = await caches.match(req);
+  if (hit) return hit;
+  const res = await fetch(req);
+  if (res.ok) {
+    const cache = await caches.open(cacheName);
+    await cache.put(req, res.clone());
+    if (cap) trim(cacheName, cap);
   }
+  return res;
+}
+
+async function staleWhileRevalidate(req, cacheName) {
+  const cache = await caches.open(cacheName);
+  const hit = await cache.match(req);
+  const refresh = fetch(req)
+    .then((res) => { if (res.ok) cache.put(req, res.clone()); return res; })
+    .catch(() => null);
+  if (hit) { refresh.catch(() => {}); return hit; }
+  return (await refresh) || Response.error();
+}
+
+async function networkFirst(req, cacheName, timeoutMs, cap) {
+  const cache = await caches.open(cacheName);
+  const hit = await cache.match(req);
+  const net = fetch(req).then((res) => {
+    if (res.ok) { cache.put(req, res.clone()).then(() => cap && trim(cacheName, cap)); }
+    return res;
+  });
+  if (!hit) return net;
+  return Promise.race([
+    net.catch(() => hit),
+    new Promise((resolve) => setTimeout(() => resolve(hit), timeoutMs)),
+  ]);
+}
+
+async function navigate(req, scope) {
+  const url = new URL(req.url);
+  const isHome = url.pathname === scope.pathname || url.pathname.endsWith("/index.html");
+  const key = isHome ? new Request(new URL("index.html", scope).href) : req;
+  const cache = await caches.open(SHELL);
+  const hit = await cache.match(key);
+  const net = fetch(req).then((res) => {
+    if (res.ok) cache.put(key, res.clone());
+    return res;
+  });
+  const fallback = async () => hit || (await cache.match(new Request(new URL("index.html", scope).href))) || Response.error();
+  if (!hit) return net.catch(fallback);
+  return Promise.race([
+    net.catch(fallback),
+    new Promise((resolve) => setTimeout(() => resolve(hit), NETWORK_TIMEOUT_MS)),
+  ]);
 }
